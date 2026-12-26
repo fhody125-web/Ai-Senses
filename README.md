@@ -1,40 +1,44 @@
 # Ai Senses
 
-Ai Senses is a collection of tools for giving AI systems better context from audio and video.
-
-I built it because handing a model a media file is not always enough. The useful part is turning that file into something the model can reason about: timestamped frames, transcripts, sound labels, and descriptions it can trust.
-
-The repo contains the middleware, router, service launchers, and tests from that work. Crucible, Nano, Omni, and OpenChamber were part of the development path, but they are examples—not the limits of the project.
+Ai Senses is a general-purpose toolkit for giving AI systems useful context from audio and video.
 
 Repository: https://github.com/fhody125-web/Ai-Senses
 
-## What is here
+## Overview
+
+Ai Senses provides media preprocessing, proxying, routing, caching, service launchers, and verification tools. It is designed to work with different models and harnesses. Crucible, Nano, Omni, and OpenChamber are implementation examples, not limitations of the project.
+
+## Vision and audio capabilities
+
+The pipeline gives a vision model the ability to process video and sound. Video is converted into timestamped frames, while audio is converted into transcripts and sound labels.
+
+The router can also load local path notes and HTTP/video URL references, combine media-model descriptions with deterministic scene and audio analysis, and produce a final answer through another model.
+
+## Repository contents
 
 - `gateway/`: media preprocessing and an OpenAI-compatible proxy, with unit tests and small fixtures.
 - `router/`: media-reference routing, sidecar integration, and integration tests.
-- `windows/`: Windows copies and PowerShell service launchers.
+- `windows/`: Windows source copies and PowerShell service launchers.
 - `verification/`: fallback, structured-output, and OpenChamber probe scripts.
 - `tools/`: configuration and documentation maintenance scripts.
-- `config/`: a sanitized provider example; the active config is not duplicated.
+- `config/`: a sanitized, harness-neutral provider example.
 
-## How the pieces fit
+## Architecture
 
-A harness sends text or media to the gateway. The gateway turns audio and video into text and images that a model can use.
-
-This gives a vision model the ability to process video and sound: video becomes timestamped frames, and audio becomes transcripts and sound labels. The router can also find media references in prompts, load large files or HTTP/video URLs, and combine a small media model's description with deterministic scene and audio analysis before asking another model for the final answer.
+A harness sends text or media to the gateway. The gateway converts audio and video into text and images that a model can use. The router can additionally resolve media references in prompts, retrieve large files or HTTP/video URLs, and combine a small media model's description with deterministic scene and audio analysis before requesting a final answer.
 
 The same building blocks can be used with different models and harnesses. No particular model or chat application defines the project.
 
-## Running it
+## Running the services
 
-The box scripts are `router/omni_server.sh`, `router/omni_router.sh`, and `gateway/gateway.sh`. The Windows launchers are `windows/omni_server_windows.ps1` and `windows/omni_router_windows.ps1`; use PowerShell execution-policy bypass if your system requires it.
+The box scripts are `router/omni_server.sh`, `router/omni_router.sh`, and `gateway/gateway.sh`. The Windows launchers are `windows/omni_server_windows.ps1` and `windows/omni_router_windows.ps1`; use PowerShell execution-policy bypass if required.
 
-Paths, models, and service addresses are configuration details. Change them for your own setup rather than treating the examples as fixed requirements.
+Paths, models, and service addresses are configuration details and can be adapted to your environment.
 
 ## Verification
 
-The verification scripts expect the original local models, media fixtures, and services. They are integration checks, not a self-contained CI suite. Small fixtures are included under `gateway/tests/`; large media and model weights are not included.
+The verification scripts expect the original local models, media fixtures, and services. They are integration checks rather than a self-contained CI suite. Small fixtures are included under `gateway/tests/`; large media and model weights are not included.
 
-## Exclusions and limitations
+## Scope and limitations
 
 Caches, logs, backups, virtualenvs, PID files, large media, model weights, and secrets are excluded. Small models can still approximate details when scene detection or exact audio analysis is unavailable.
