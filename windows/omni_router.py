@@ -537,6 +537,153 @@ def strip_media_tools(payload: dict) -> dict:
     return result
 
 
+DIRECT_MEDIA_NOTE = "[Earlier media attachment omitted from this text-only follow-up.]"
+MEDIA_FOLLOWUP_KEYWORDS = (
+    "describe", "transcribe", "summarize", "caption", "watch",
+    "video", "audio", "sound", "recording", "clip", "frame", "frames",
+    "timestamp", "timestamps", "scene", "scenes", "transcript", "media",
+    "screen", "music", "voice", "subtitle", "screenshot",
+    "what do you see", "what do you hear", "what happens", "what happened",
+    "what he did", "what she did", "what they did",
+    "what did he", "what did she", "what did they", "every step",
+)
+
+
+def media_followup_request_text(text: str) -> bool:
+    lower = (text or "").lower()
+    return any(keyword in lower for keyword in MEDIA_FOLLOWUP_KEYWORDS)
+
+
+def gemini_part_is_media(part: dict) -> bool:
+    if not isinstance(part, dict):
+        return False
+    inline = part.get("inlineData") if isinstance(part.get("inlineData"), dict) else part.get("inline_data")
+    if not isinstance(inline, dict):
+        return False
+    mime = str(inline.get("mimeType") or inline.get("mime_type") or "").lower()
+    return isinstance(inline.get("data"), str) and mime.startswith(("audio/", "video/", "image/"))
+
+
+def gemini_turn_has_media(item: dict) -> bool:
+    if not isinstance(item, dict):
+        return False
+    for part in item.get("parts", []) if isinstance(item.get("parts"), list) else []:
+        if not isinstance(part, dict):
+            continue
+        if gemini_part_is_media(part):
+            return True
+        if isinstance(part.get("text"), str) and text_references(part["text"]):
+            return True
+    return False
+
+
+def gemini_turn_text(item: dict) -> str:
+    if not isinstance(item, dict):
+        return ""
+    return "\n".join(part["text"] for part in item.get("parts", []) if isinstance(part, dict) and isinstance(part.get("text"), str))
+
+
+def gemini_latest_user(payload: dict):
+    contents = payload.get("contents")
+    if not isinstance(contents, list):
+        return None, None
+    for index in range(len(contents) - 1, -1, -1):
+        item = contents[index]
+        if isinstance(item, dict) and (item.get("role") or "user") == "user" and isinstance(item.get("parts"), list):
+            return index, item
+    return None, None
+
+
+def gemini_should_use_media(payload: dict) -> bool:
+    contents = payload.get("contents")
+    if not isinstance(contents, list):
+        return False
+    latest_index, latest = gemini_latest_user(payload)
+    if latest is None:
+        return False
+    if gemini_turn_has_media(latest):
+        return True
+    has_history = any(gemini_turn_has_media(item) for index, item in enumerate(contents) if index != latest_index and isinstance(item, dict))
+    return has_history and media_followup_request_text(gemini_turn_text(latest))
+
+
+def strip_gemini_media_for_direct(payload: dict) -> dict:
+    def walk(value):
+        if isinstance(value, dict):
+            if gemini_part_is_media(value):
+                return {"text": DIRECT_MEDIA_NOTE}
+            return {key: walk(child) for key, child in value.items()}
+        if isinstance(value, list):
+            return [walk(child) for child in value]
+        return value
+    return walk(payload)
+
+
+def chat_part_is_media(part: dict) -> bool:
+    try:
+        return gateway.media_from_part(part) is not None
+    except Exception:
+        return False
+
+
+def chat_turn_has_media(message: dict) -> bool:
+    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        return False
+    for part in message["content"]:
+        if not isinstance(part, dict):
+            continue
+        if chat_part_is_media(part):
+            return True
+        if part.get("type") == "text" and isinstance(part.get("text"), str) and text_references(part["text"]):
+            return True
+    return False
+
+
+def chat_message_text(message: dict) -> str:
+    if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+        return ""
+    return "\n".join(part["text"] for part in message["content"] if isinstance(part, dict) and isinstance(part.get("text"), str))
+
+
+def chat_latest_user(payload: dict):
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return None, None
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        if isinstance(message, dict) and message.get("role") == "user":
+            return index, message
+    return None, None
+
+
+def chat_should_use_media(payload: dict) -> bool:
+    messages = payload.get("messages")
+    if not isinstance(messages, list):
+        return False
+    latest_index, latest = chat_latest_user(payload)
+    if latest is None:
+        return False
+    if chat_turn_has_media(latest):
+        return True
+    has_history = any(chat_turn_has_media(message) for index, message in enumerate(messages) if index != latest_index and isinstance(message, dict))
+    return has_history and media_followup_request_text(chat_message_text(latest))
+
+
+def strip_chat_media_for_direct(payload: dict) -> dict:
+    result = copy.deepcopy(payload)
+    for message in result.get("messages", []):
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        content = []
+        for part in message["content"]:
+            if isinstance(part, dict) and chat_part_is_media(part):
+                content.append({"type": "text", "text": DIRECT_MEDIA_NOTE})
+            else:
+                content.append(part)
+        message["content"] = content
+    return result
+
+
 class OmniRouterHandler(gateway.GatewayHandler):
     def read_json(self) -> tuple[bytes, dict]:
         length = int(self.headers.get("Content-Length", "0") or 0)
@@ -622,9 +769,16 @@ class OmniRouterHandler(gateway.GatewayHandler):
             return
         stream = bool(payload.get("stream"))
         try:
+            if not chat_should_use_media(payload):
+                direct_payload = strip_chat_media_for_direct(payload)
+                history_omitted = direct_payload != payload
+                direct_body = json.dumps(direct_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") if history_omitted else raw
+                log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=history_omitted)
+                self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", direct_body, stream)
+                return
             prepared, media = prepare_chat_references(payload)
             if not media:
-                log("router_direct", request_id=request_id, stream=stream)
+                log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=False)
                 self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", raw, stream)
                 return
             descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
@@ -649,10 +803,19 @@ class OmniRouterHandler(gateway.GatewayHandler):
             self.send_json(error.status, error.payload())
             return
         try:
+            if not gemini_should_use_media(payload):
+                direct_payload = strip_gemini_media_for_direct(payload)
+                history_omitted = direct_payload != payload
+                openai_payload = gateway.gemini_request_to_openai(direct_payload, model, None, request_id, stream=streaming)
+                body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=history_omitted)
+                self.proxy_gemini_nano(model, body, streaming)
+                return
             replaced, media = prepare_gemini_references(payload)
             if not media:
                 openai_payload = gateway.gemini_request_to_openai(replaced, model, None, request_id, stream=streaming)
                 body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=False)
                 self.proxy_gemini_nano(model, body, streaming)
                 return
             descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]

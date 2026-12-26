@@ -48,4 +48,10 @@ second_text, second_call, second_seconds = post({"contents": second_contents, "t
 print("SECOND_SECONDS", second_seconds, "HAS_TOOL_CALL", second_call, "TEXT", second_text[:700])
 assert second_text and not second_call, "follow-up should be a final answer without tool calls"
 assert second_seconds < 60, f"follow-up too slow: {second_seconds}s"
+
+third_contents = second_contents + [{"role": "model", "parts": [{"text": second_text}]}, {"role": "user", "parts": [{"text": "Reply with exactly DIRECT_TEXT_OK."}]}]
+third_text, third_call, third_seconds = post({"contents": third_contents, "tools": TOOLS, "generationConfig": {"maxOutputTokens": 128, "temperature": 0}})
+print("THIRD_SECONDS", third_seconds, "HAS_TOOL_CALL", third_call, "TEXT", third_text[:300])
+assert "DIRECT_TEXT_OK" in third_text and not third_call, "unrelated follow-up should answer directly"
+assert third_seconds < 20, f"unrelated follow-up too slow: {third_seconds}s"
 print("OBJECT_BROWSER_REGRESSION_PASS")
