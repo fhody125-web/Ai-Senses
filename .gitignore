@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+*.pid
+*.log
+*.tgz
+cache/
+.venv/
+*.backup-*
+.DS_Store

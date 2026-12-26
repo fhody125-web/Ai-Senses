@@ -1,0 +1,105 @@
+import base64
+import copy
+import json
+
+import gateway
+import omni_router as router
+
+
+def check(condition, message):
+    if not condition:
+        raise AssertionError(message)
+
+
+text, parsed = router.parse_omni_content("```json\n{\"a\": 1}\n```")
+check(parsed == {"a": 1}, "Omni JSON code fence parsing")
+check(router.description_text({"json": {"a": 1}, "text": "raw"}) == '{"a":1}', "structured description serialization")
+check(router.packet_text({"parts": [{"text": "exact timestamps"}, {"image_url": {"url": "data:image/jpeg;base64,AA"}}]}) == "exact timestamps", "Gateway packet text extraction")
+check("Gateway analysis" in router.description_text({"json": {"a": 1}, "analysis": "exact timestamps"}), "Gateway analysis reaches Nano description")
+
+gemini_payload = {"contents": [{"role": "user", "parts": [{"text": "x"}, {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(b"RIFFtest").decode()}}]}]}
+check(router.gemini_has_media(payload=gemini_payload), "Gemini media detection")
+replaced, media = router.replace_gemini_media(gemini_payload)
+check(len(media) == 1 and media[0].kind == "audio", "Gemini media extraction")
+check(replaced["contents"][0]["parts"][1] == {"text": "__OMNI_MEDIA_0__"}, "Gemini media placeholder")
+converted = gateway.gemini_request_to_openai(replaced, "nano", None, "test", stream=False)
+check(converted["messages"][0]["content"][0]["text"] == "x", "Gemini text preservation")
+converted = router.replace_placeholders(converted, ["DESCRIPTION"])
+check(any("Omni media description" in part.get("text", "") and "DESCRIPTION" in part.get("text", "") for message in converted["messages"] for part in message.get("content", []) if isinstance(part, dict)), "Omni description substitution")
+
+wav = base64.b64encode(b"wav-test").decode()
+audio_part = {"type": "input_audio", "input_audio": {"data": wav, "format": "wav"}}
+chat_payload = {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": "x"}, audio_part]}]}
+original = copy.deepcopy(chat_payload)
+media = router.extract_chat_media(chat_payload)
+check(len(media) == 1 and media[0].kind == "audio", "Chat media extraction")
+modified = router.replace_chat_media(chat_payload, ["DESCRIPTION"])
+check(modified["messages"][0]["content"][1]["type"] == "text", "Chat media replaced by text")
+check("Omni media description" in modified["messages"][0]["content"][1]["text"] and "DESCRIPTION" in modified["messages"][0]["content"][1]["text"], "Chat Omni description inserted")
+check(chat_payload == original, "Chat payload remains immutable")
+# Path-note and URL reference support
+import tempfile
+from pathlib import Path
+
+path_note = "File on disk: C:\\Users\\user\\Videos\\clip.mkv (261.2 MB). Its content is not in this message. Read what you need from it with your tools."
+check(router.text_references(path_note) == ["C:\\Users\\user\\Videos\\clip.mkv"], "OpenChamber path-note extraction")
+check(router.text_references("Watch https://example.com/clip.mp4 now") == ["https://example.com/clip.mp4"], "HTTP video URL extraction")
+with tempfile.TemporaryDirectory() as temp:
+    media_path = Path(temp) / "clip.wav"
+    media_path.write_bytes(b"RIFFtest")
+    chat_with_note = {"model": "m", "messages": [{"role": "user", "content": [{"type": "text", "text": f"File on disk: {media_path} (1.0 KB). Its content is not in this message."}]}]}
+    prepared, media = router.prepare_chat_references(chat_with_note)
+    check(len(media) == 1 and media[0].kind == "audio", "Path-note media loading")
+    check(any(part.get("text") == "__OMNI_MEDIA_0__" for message in prepared["messages"] for part in message.get("content", []) if isinstance(part, dict)), "Path-note placeholder insertion")
+    replaced = router.replace_placeholders(prepared, ["DESCRIPTION"])
+    check(any("Omni media description" in part.get("text", "") and "DESCRIPTION" in part.get("text", "") for message in replaced["messages"] for part in message.get("content", []) if isinstance(part, dict)), "Path-note description substitution")
+    # OpenChamber sends Gemini text parts as {"text": ...}, without a type field.
+    gemini_with_note = {"contents": [{"role": "user", "parts": [{"text": f"File on disk: {media_path} (1.0 KB). Its content is not in this message."}]}]}
+    prepared_gemini, gemini_media = router.prepare_gemini_references(gemini_with_note)
+    check(len(gemini_media) == 1 and gemini_media[0].kind == "audio", "Gemini path-note media loading without a type field")
+    check(any(part.get("text") == "__OMNI_MEDIA_0__" for item in prepared_gemini["contents"] for part in item.get("parts", []) if isinstance(part, dict)), "Gemini path-note placeholder insertion")
+    old_limit = router.MAX_REFERENCE_BYTES
+    router.MAX_REFERENCE_BYTES = 4
+    try:
+        try:
+            router.load_reference(str(media_path))
+            raise AssertionError("reference size limit should fail")
+        except gateway.MediaError:
+            pass
+    finally:
+        router.MAX_REFERENCE_BYTES = old_limit
+    try:
+        router.load_reference(str(Path(temp) / "missing.mp4"))
+        raise AssertionError("missing reference should fail")
+    except gateway.MediaError as error:
+        check(error.code == "media_not_found", "Missing path note returns media_not_found")
+
+# HTTP/video references must work in both chat and native Gemini payloads.
+original_load_reference = router.load_reference
+url_calls = []
+def fake_load_reference(uri):
+    url_calls.append(uri)
+    return gateway.MediaInput("video", "video/mp4", b"video-test", "clip.mp4")
+router.load_reference = fake_load_reference
+try:
+    url = "https://example.com/clip.mp4?download=1"
+    chat_url = {"messages": [{"role": "user", "content": [{"type": "text", "text": f"Describe {url}"}]}]}
+    prepared_chat, chat_media = router.prepare_chat_references(chat_url)
+    check(len(chat_media) == 1 and chat_media[0].kind == "video", "Chat HTTP video reference loading")
+    gemini_url = {"contents": [{"role": "user", "parts": [{"text": f"Describe {url}"}]}]}
+    prepared_gemini_url, gemini_url_media = router.prepare_gemini_references(gemini_url)
+    check(len(gemini_url_media) == 1 and gemini_url_media[0].kind == "video", "Gemini HTTP video reference loading")
+    check(url_calls == [url, url], "HTTP references are loaded once per prompt")
+finally:
+    router.load_reference = original_load_reference
+
+with_system = {"messages": [{"role": "system", "content": "Original system prompt."}, {"role": "user", "content": [{"type": "text", "text": "Describe the video."}]}]}
+instructed = router.with_media_instruction(with_system)
+check(sum(message.get("role") == "system" for message in instructed["messages"]) == 1, "Media instruction does not duplicate system messages")
+check("Original system prompt." in instructed["messages"][0]["content"] and router.MEDIA_INSTRUCTION in instructed["messages"][0]["content"], "Media instruction merges with existing system prompt")
+
+media_tools = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe the video."}]}], "tools": [{"type": "function"}], "tool_choice": "auto"}
+check(router.media_description_request(media_tools), "Media description request detection")
+stripped_tools = router.strip_media_tools(media_tools)
+check("tools" not in stripped_tools and "tool_choice" not in stripped_tools, "Nano media requests strip tool loop")
+print("ROUTER_UNIT_TESTS_PASS")
