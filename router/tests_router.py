@@ -106,40 +106,43 @@ check(router.COMPRESSION_VIDEO_WIDTH >= 960, "router compression width increased
 check(router.COMPRESSION_VIDEO_FPS >= 30, "router compression fps increased")
 check("chronological order" in router.omni_prompt("video"), "video prompt asks for step-by-step actions")
 
-# Historical media must not hijack unrelated follow-up turns.
+# Historical media stays available through the model-controlled omni_media tool.
 inline_video = {"inlineData": {"mimeType": "video/mp4", "data": base64.b64encode(b"video-test").decode()}}
 gemini_history = {"contents": [
     {"role": "user", "parts": [{"text": "what do you see?"}, inline_video]},
     {"role": "model", "parts": [{"text": "It shows a test."}]},
     {"role": "user", "parts": [{"text": "Write a Python function to reverse a string."}]},
 ], "tools": [{"functionDeclarations": [{"name": "shell"}]}]}
-check(not router.gemini_should_use_media(gemini_history), "Unrelated Gemini turn bypasses historical media")
+check(not router.gemini_latest_turn_has_media(gemini_history), "Gemini follow-up has no new media")
+check(router.gemini_history_has_media(gemini_history), "Gemini history media is detected")
 stripped_gemini = router.strip_gemini_media_for_direct(gemini_history)
 check(not router.gemini_has_media(stripped_gemini), "Direct Gemini turn omits historical media")
 converted_direct = gateway.gemini_request_to_openai(stripped_gemini, "nano", None, "test", stream=False)
 check("tools" in converted_direct and converted_direct["tools"][0]["function"]["name"] == "shell", "Direct Gemini turn keeps tools")
 check(any(router.DIRECT_MEDIA_NOTE in part.get("text", "") for message in converted_direct["messages"] for part in message.get("content", []) if isinstance(part, dict)), "Direct Gemini turn marks omitted history media")
-gemini_followup = copy.deepcopy(gemini_history)
-gemini_followup["contents"][-1]["parts"] = [{"text": "what did he do in every step?"}]
-check(router.gemini_should_use_media(gemini_followup), "Media-related Gemini follow-up uses media path")
+with_media_tool = router.add_omni_media_tool(converted_direct)
+check(any(tool["function"]["name"] == "omni_media" for tool in with_media_tool["tools"]), "Gemini history media adds omni_media tool")
+check(any(tool["function"]["name"] == "shell" for tool in with_media_tool["tools"]), "Gemini omni_media tool preserves existing tools")
+check(router.OMNI_MEDIA_TOOL_INSTRUCTION in with_media_tool["messages"][0]["content"], "Gemini omni_media tool instruction is added")
 gemini_new_media = copy.deepcopy(gemini_history)
 gemini_new_media["contents"][-1]["parts"].append(inline_video)
-check(router.gemini_should_use_media(gemini_new_media), "New Gemini media uses media path")
+check(router.gemini_latest_turn_has_media(gemini_new_media), "New Gemini media is detected in the latest turn")
 
 chat_history = {"model": "m", "messages": [
     {"role": "user", "content": [{"type": "text", "text": "what do you see?"}, audio_part]},
     {"role": "assistant", "content": "It is a test."},
     {"role": "user", "content": [{"type": "text", "text": "Write a Python function."}]},
-], "tools": [{"type": "function"}]}
-check(not router.chat_should_use_media(chat_history), "Unrelated chat turn bypasses historical media")
+], "tools": [{"type": "function", "function": {"name": "shell"}}]}
+check(not router.chat_latest_turn_has_media(chat_history), "Chat follow-up has no new media")
+check(router.chat_history_has_media(chat_history), "Chat history media is detected")
 stripped_chat = router.strip_chat_media_for_direct(chat_history)
 check(not any(router.chat_part_is_media(part) for part in stripped_chat["messages"][0]["content"]), "Direct chat turn omits historical media")
 check(stripped_chat["tools"] == chat_history["tools"], "Direct chat turn keeps tools")
 check(any(part.get("text") == router.DIRECT_MEDIA_NOTE for part in stripped_chat["messages"][0]["content"]), "Direct chat turn marks omitted history media")
-chat_followup = copy.deepcopy(chat_history)
-chat_followup["messages"][-1]["content"] = [{"type": "text", "text": "what does the audio say?"}]
-check(router.chat_should_use_media(chat_followup), "Media-related chat follow-up uses media path")
+chat_with_media_tool = router.add_omni_media_tool(stripped_chat)
+check(any(tool["function"]["name"] == "omni_media" for tool in chat_with_media_tool["tools"]), "Chat history media adds omni_media tool")
+check(any(tool.get("function", {}).get("name") == "shell" for tool in chat_with_media_tool["tools"]), "Chat omni_media tool preserves existing tools")
 chat_new_media = copy.deepcopy(chat_history)
 chat_new_media["messages"][-1]["content"].append(audio_part)
-check(router.chat_should_use_media(chat_new_media), "New chat media uses media path")
+check(router.chat_latest_turn_has_media(chat_new_media), "New chat media is detected in the latest turn")
 print("ROUTER_UNIT_TESTS_PASS")

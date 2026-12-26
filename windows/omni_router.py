@@ -538,20 +538,50 @@ def strip_media_tools(payload: dict) -> dict:
 
 
 DIRECT_MEDIA_NOTE = "[Earlier media attachment omitted from this text-only follow-up.]"
-MEDIA_FOLLOWUP_KEYWORDS = (
-    "describe", "transcribe", "summarize", "caption", "watch",
-    "video", "audio", "sound", "recording", "clip", "frame", "frames",
-    "timestamp", "timestamps", "scene", "scenes", "transcript", "media",
-    "screen", "music", "voice", "subtitle", "screenshot",
-    "what do you see", "what do you hear", "what happens", "what happened",
-    "what he did", "what she did", "what they did",
-    "what did he", "what did she", "what did they", "every step",
-)
+OMNI_MEDIA_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "omni_media",
+        "description": "Inspect a previously attached video, audio file, or image with the local Omni media model. Use this for follow-up questions about earlier media when the available conversation is insufficient or may be wrong. Provide a specific question or focus.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Specific question or visual/audio detail to inspect in the previously attached media."},
+            },
+            "required": ["question"],
+        },
+    },
+}
+OMNI_MEDIA_TOOL_INSTRUCTION = "You can call the omni_media tool when the user asks about a previously attached video, audio file, or image and you need a fresh, focused analysis from the local Omni media model. Pass a specific question. Do not call it for unrelated questions."
 
 
-def media_followup_request_text(text: str) -> bool:
-    lower = (text or "").lower()
-    return any(keyword in lower for keyword in MEDIA_FOLLOWUP_KEYWORDS)
+def with_system_text(payload: dict, text: str) -> dict:
+    result = copy.deepcopy(payload)
+    messages = result.get("messages")
+    if not isinstance(messages, list):
+        messages = []
+        result["messages"] = messages
+    if messages and isinstance(messages[0], dict) and messages[0].get("role") == "system":
+        content = messages[0].get("content")
+        if isinstance(content, str):
+            messages[0]["content"] = content + "\n" + text
+        elif isinstance(content, list):
+            content.append({"type": "text", "text": text})
+        else:
+            messages[0]["content"] = text
+    else:
+        messages.insert(0, {"role": "system", "content": text})
+    return result
+
+
+def add_omni_media_tool(payload: dict) -> dict:
+    result = with_system_text(payload, OMNI_MEDIA_TOOL_INSTRUCTION)
+    tools = result.get("tools")
+    if isinstance(tools, list):
+        result["tools"] = list(tools) + [copy.deepcopy(OMNI_MEDIA_TOOL)]
+    else:
+        result["tools"] = [copy.deepcopy(OMNI_MEDIA_TOOL)]
+    return result
 
 
 def gemini_part_is_media(part: dict) -> bool:
@@ -594,17 +624,17 @@ def gemini_latest_user(payload: dict):
     return None, None
 
 
-def gemini_should_use_media(payload: dict) -> bool:
+def gemini_latest_turn_has_media(payload: dict) -> bool:
+    _, latest = gemini_latest_user(payload)
+    return latest is not None and gemini_turn_has_media(latest)
+
+
+def gemini_history_has_media(payload: dict) -> bool:
     contents = payload.get("contents")
     if not isinstance(contents, list):
         return False
-    latest_index, latest = gemini_latest_user(payload)
-    if latest is None:
-        return False
-    if gemini_turn_has_media(latest):
-        return True
-    has_history = any(gemini_turn_has_media(item) for index, item in enumerate(contents) if index != latest_index and isinstance(item, dict))
-    return has_history and media_followup_request_text(gemini_turn_text(latest))
+    latest_index, _ = gemini_latest_user(payload)
+    return any(gemini_turn_has_media(item) for index, item in enumerate(contents) if index != latest_index and isinstance(item, dict))
 
 
 def strip_gemini_media_for_direct(payload: dict) -> dict:
@@ -656,17 +686,17 @@ def chat_latest_user(payload: dict):
     return None, None
 
 
-def chat_should_use_media(payload: dict) -> bool:
+def chat_latest_turn_has_media(payload: dict) -> bool:
+    _, latest = chat_latest_user(payload)
+    return latest is not None and chat_turn_has_media(latest)
+
+
+def chat_history_has_media(payload: dict) -> bool:
     messages = payload.get("messages")
     if not isinstance(messages, list):
         return False
-    latest_index, latest = chat_latest_user(payload)
-    if latest is None:
-        return False
-    if chat_turn_has_media(latest):
-        return True
-    has_history = any(chat_turn_has_media(message) for index, message in enumerate(messages) if index != latest_index and isinstance(message, dict))
-    return has_history and media_followup_request_text(chat_message_text(latest))
+    latest_index, _ = chat_latest_user(payload)
+    return any(chat_turn_has_media(message) for index, message in enumerate(messages) if index != latest_index and isinstance(message, dict))
 
 
 def strip_chat_media_for_direct(payload: dict) -> dict:
@@ -741,6 +771,155 @@ class OmniRouterHandler(gateway.GatewayHandler):
             if connection:
                 connection.close()
 
+    def call_nano_json(self, payload: dict) -> dict:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        connection = None
+        try:
+            connection, response = http_open(NANO_HOST, NANO_PORT, "POST", "/v1/chat/completions", body, json_headers(), timeout=600)
+            raw = response.read()
+            if response.status != 200:
+                raise RuntimeError(f"Nano upstream error HTTP {response.status}: {raw.decode('utf-8', 'replace')[-1000:]}")
+            return json.loads(raw)
+        finally:
+            if connection:
+                connection.close()
+
+    def run_omni_media_tool(self, original_payload: dict, protocol: str, arguments, request_id: str) -> str:
+        if isinstance(arguments, str):
+            try:
+                arguments = json.loads(arguments)
+            except Exception:
+                arguments = {"question": arguments}
+        if not isinstance(arguments, dict):
+            arguments = {}
+        question = str(arguments.get("question") or "").strip() or "Describe the details relevant to the current follow-up question."
+        started = time.monotonic()
+        try:
+            if protocol == "gemini":
+                _, media = prepare_gemini_references(original_payload)
+            else:
+                _, media = prepare_chat_references(original_payload)
+            if not media:
+                return "No previously attached media was found to analyze."
+            log("router_media_tool_start", request_id=request_id, protocol=protocol, media=len(media), question=question[:200])
+            results = []
+            for item in media:
+                prompt = omni_prompt(item.kind) + "\nFocus: " + question
+                result = OMNI.describe(item, prompt)
+                results.append(description_text(result))
+            log("router_media_tool_done", request_id=request_id, protocol=protocol, media=len(media), duration_ms=round((time.monotonic() - started) * 1000, 1))
+            return "\n\n".join(results)
+        except Exception as exc:
+            log("router_media_tool_error", request_id=request_id, protocol=protocol, error=repr(exc))
+            return f"Omni media analysis failed: {exc}"
+
+    def complete_with_media_tool(self, original_payload: dict, model: str, protocol: str, request_id: str) -> dict:
+        if protocol == "gemini":
+            direct_payload = strip_gemini_media_for_direct(original_payload)
+            openai_payload = gateway.gemini_request_to_openai(direct_payload, model, None, request_id, stream=False)
+        else:
+            direct_payload = strip_chat_media_for_direct(original_payload)
+            openai_payload = copy.deepcopy(direct_payload)
+            openai_payload["stream"] = False
+            openai_payload.pop("stream_options", None)
+            if model:
+                openai_payload["model"] = model
+        openai_payload = add_omni_media_tool(openai_payload)
+        response_json = self.call_nano_json(openai_payload)
+        message = (response_json.get("choices") or [{}])[0].get("message") or {}
+        tool_calls = message.get("tool_calls") or []
+        synthetic = [call for call in tool_calls if isinstance(call, dict) and (call.get("function") or {}).get("name") == "omni_media"]
+        if not synthetic:
+            return response_json
+        log("router_media_tool_request", request_id=request_id, protocol=protocol, calls=len(synthetic))
+        messages = list(openai_payload.get("messages") or [])
+        assistant_calls = []
+        for call in synthetic:
+            call_copy = copy.deepcopy(call)
+            if not call_copy.get("id"):
+                call_copy["id"] = f"call_{uuid.uuid4().hex[:24]}"
+            call_copy.setdefault("type", "function")
+            assistant_calls.append(call_copy)
+        messages.append({"role": "assistant", "content": message.get("content") or None, "tool_calls": assistant_calls})
+        for call in assistant_calls:
+            function = call.get("function") or {}
+            result = self.run_omni_media_tool(original_payload, protocol, function.get("arguments"), request_id)
+            messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+        next_payload = copy.deepcopy(openai_payload)
+        next_payload["messages"] = messages
+        next_payload.pop("tools", None)
+        next_payload.pop("tool_choice", None)
+        next_payload["stream"] = False
+        next_payload.pop("stream_options", None)
+        log("router_media_tool_followup", request_id=request_id, protocol=protocol)
+        return self.call_nano_json(next_payload)
+
+    def send_gemini_openai_response(self, model: str, openai_obj: dict, streaming: bool) -> None:
+        gemini = gateway.openai_response_to_gemini(openai_obj, model)
+        if not streaming:
+            self.send_json(200, gemini)
+            return
+        writer, keepalive = self.start_sse()
+        keepalive.stop()
+        try:
+            candidates = gemini.get("candidates") or []
+            parts = []
+            finish = "STOP"
+            for candidate in candidates:
+                if not isinstance(candidate, dict):
+                    continue
+                parts.extend((candidate.get("content") or {}).get("parts") or [])
+                finish = candidate.get("finishReason") or finish
+            if parts:
+                event = {"candidates": [{"content": {"role": "model", "parts": parts}, "index": 0}]}
+                writer.write(("data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8"))
+            final = {"candidates": [{"content": {"role": "model", "parts": []}, "finishReason": finish, "index": 0}], "modelVersion": model}
+            if gemini.get("usageMetadata"):
+                final["usageMetadata"] = gemini["usageMetadata"]
+            writer.write(("data: " + json.dumps(final, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8"))
+        finally:
+            keepalive.stop()
+            writer.end()
+
+    def send_chat_openai_response(self, openai_obj: dict, streaming: bool) -> None:
+        if not streaming:
+            self.send_json(200, openai_obj)
+            return
+        writer, keepalive = self.start_sse()
+        keepalive.stop()
+        try:
+            choice = (openai_obj.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            delta = {}
+            if message.get("role"):
+                delta["role"] = message["role"]
+            if message.get("reasoning_content"):
+                delta["reasoning_content"] = message["reasoning_content"]
+            if message.get("content"):
+                delta["content"] = message["content"]
+            if message.get("tool_calls"):
+                converted = []
+                for index, call in enumerate(message["tool_calls"]):
+                    if isinstance(call, dict):
+                        item = copy.deepcopy(call)
+                        item["index"] = index
+                        converted.append(item)
+                if converted:
+                    delta["tool_calls"] = converted
+            base_id = openai_obj.get("id") or f"chatcmpl-{uuid.uuid4().hex}"
+            created = openai_obj.get("created") or int(time.time())
+            if delta:
+                event = {"id": base_id, "object": "chat.completion.chunk", "created": created, "model": openai_obj.get("model", ""), "choices": [{"index": 0, "delta": delta, "finish_reason": None}]}
+                writer.write(("data: " + json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8"))
+            final = {"id": base_id, "object": "chat.completion.chunk", "created": created, "model": openai_obj.get("model", ""), "choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason") or "stop"}]}
+            if openai_obj.get("usage"):
+                final["usage"] = openai_obj["usage"]
+            writer.write(("data: " + json.dumps(final, ensure_ascii=False, separators=(",", ":")) + "\n\n").encode("utf-8"))
+            writer.write(b"data: [DONE]\n\n")
+        finally:
+            keepalive.stop()
+            writer.end()
+
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
         if path == "/health":
@@ -769,24 +948,26 @@ class OmniRouterHandler(gateway.GatewayHandler):
             return
         stream = bool(payload.get("stream"))
         try:
-            if not chat_should_use_media(payload):
-                direct_payload = strip_chat_media_for_direct(payload)
-                history_omitted = direct_payload != payload
-                direct_body = json.dumps(direct_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8") if history_omitted else raw
-                log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=history_omitted)
-                self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", direct_body, stream)
+            if chat_latest_turn_has_media(payload):
+                prepared, media = prepare_chat_references(payload)
+                if not media:
+                    log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=False)
+                    self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", raw, stream)
+                    return
+                descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
+                texts = [description_text(item) for item in descriptions]
+                modified = strip_media_tools(with_media_instruction(replace_placeholders(prepared, texts)))
+                body = json.dumps(modified, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                log("router_omni_chat", request_id=request_id, media=len(media), stream=stream)
+                self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", body, stream)
                 return
-            prepared, media = prepare_chat_references(payload)
-            if not media:
-                log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=False)
-                self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", raw, stream)
+            if chat_history_has_media(payload):
+                log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=True, media_tool=True)
+                response_json = self.complete_with_media_tool(payload, payload.get("model", ""), "openai", request_id)
+                self.send_chat_openai_response(response_json, stream)
                 return
-            descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
-            texts = [description_text(item) for item in descriptions]
-            modified = strip_media_tools(with_media_instruction(replace_placeholders(prepared, texts)))
-            body = json.dumps(modified, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            log("router_omni_chat", request_id=request_id, media=len(media), stream=stream)
-            self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", body, stream)
+            log("router_direct", request_id=request_id, stream=stream, protocol="openai", history_media_omitted=False)
+            self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", raw, stream)
         except Exception as exc:
             log("router_fallback_chat", request_id=request_id, error=repr(exc))
             self.proxy_to(FALLBACK_HOST, FALLBACK_PORT, "/v1/chat/completions", raw, stream)
@@ -803,27 +984,30 @@ class OmniRouterHandler(gateway.GatewayHandler):
             self.send_json(error.status, error.payload())
             return
         try:
-            if not gemini_should_use_media(payload):
-                direct_payload = strip_gemini_media_for_direct(payload)
-                history_omitted = direct_payload != payload
-                openai_payload = gateway.gemini_request_to_openai(direct_payload, model, None, request_id, stream=streaming)
-                body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=history_omitted)
-                self.proxy_gemini_nano(model, body, streaming)
-                return
-            replaced, media = prepare_gemini_references(payload)
-            if not media:
+            if gemini_latest_turn_has_media(payload):
+                replaced, media = prepare_gemini_references(payload)
+                if not media:
+                    openai_payload = gateway.gemini_request_to_openai(replaced, model, None, request_id, stream=streaming)
+                    body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=False)
+                    self.proxy_gemini_nano(model, body, streaming)
+                    return
+                descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
+                texts = [description_text(item) for item in descriptions]
                 openai_payload = gateway.gemini_request_to_openai(replaced, model, None, request_id, stream=streaming)
+                openai_payload = strip_media_tools(with_media_instruction(replace_placeholders(openai_payload, texts)))
                 body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=False)
+                log("router_omni_gemini", request_id=request_id, media=len(media), stream=streaming)
                 self.proxy_gemini_nano(model, body, streaming)
                 return
-            descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
-            texts = [description_text(item) for item in descriptions]
-            openai_payload = gateway.gemini_request_to_openai(replaced, model, None, request_id, stream=streaming)
-            openai_payload = strip_media_tools(with_media_instruction(replace_placeholders(openai_payload, texts)))
+            if gemini_history_has_media(payload):
+                log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=True, media_tool=True)
+                response_json = self.complete_with_media_tool(payload, model, "gemini", request_id)
+                self.send_gemini_openai_response(model, response_json, streaming)
+                return
+            openai_payload = gateway.gemini_request_to_openai(payload, model, None, request_id, stream=streaming)
             body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            log("router_omni_gemini", request_id=request_id, media=len(media), stream=streaming)
+            log("router_direct", request_id=request_id, stream=streaming, protocol="gemini", history_media_omitted=False)
             self.proxy_gemini_nano(model, body, streaming)
         except Exception as exc:
             log("router_fallback_gemini", request_id=request_id, error=repr(exc))
