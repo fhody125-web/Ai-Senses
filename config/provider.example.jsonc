@@ -1,0 +1,15 @@
+{
+  // Example provider configuration for a compatible harness.
+  "providers": {
+    "media": {
+      "name": "Local media services",
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8781/v1",
+        "apiKey": "local",
+        "headerTimeout": false,
+        "chunkTimeout": false
+      }
+    }
+  }
+}

@@ -1,4 +1,6 @@
-# Crucible NemoChonk quality notes (2026-12-25)
+# Ai Senses quality notes
+
+These implementation-specific notes are kept for reference. Ai Senses itself is model- and harness-independent.
 
 ## Live configuration
 - Crucible 0.56.0, direct bind `192.168.8.40:8747`, 8 x 1M sessions, vision on.
@@ -131,3 +133,9 @@
 - [x] Native OpenChamber scene fixture session `ses_d4d24f804ffeF1JONah5Xc8PTn` returned exact `00:02.00` and `00:04.00` scene changes plus `Silence`, `Dial tone`, and `Telephone` labels with RMS/ZCR measurements; native URL session `ses_d4d23cea5ffeekh6NDJyUqYrN3` also passed with `TOOLS []`.
 - [x] Final follow-up services: Windows router PID 26720 and Omni PID 18012; box router PID 1564220 and Omni PID 1561137. Gateway PID 1539439 and Crucible/Nano PID 1525916 remained unchanged; temporary probe server and tunnels were stopped.
 - Remaining limitation: gateway scene detection can miss changes in continuous gameplay, and Omni/Nano can still approximate visual or audio details when no exact analysis is available. This is a precision improvement, not a larger-model replacement.
+
+## Public Ai Senses repository
+
+- Repository: https://github.com/fhody125-web/Ai-Senses
+- The current `main` branch contains the source bundle and documentation.
+- The project is general; these notes document specific implementations and verification runs.

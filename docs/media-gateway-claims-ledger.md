@@ -1,6 +1,6 @@
-# Media gateway session claims ledger
+# Ai Senses claims ledger
 
-Started: 2026-12-25, fresh OpenChamber session; old session `ses_d529…` is not reused or edited.
+Started: 2026-12-25. These notes preserve the original implementation history; the project itself is not limited to OpenChamber, Nano, or Omni. The old session `ses_d529…` was not reused or edited.
 
 ## Acceptance promises
 
@@ -124,3 +124,9 @@ Started: 2026-12-25, fresh OpenChamber session; old session `ses_d529…` is not
 - [x] `ROUTER_UNIT_TESTS_PASS`, `ROUTER_INTEGRATION_PASS`, `WINDOWS_ROUTER_REFERENCES_PASS`, and `ROUTER_FALLBACK_PASS` passed after the change.
 - [x] Native scene fixture session `ses_d4d24f804ffeF1JONah5Xc8PTn` returned exact `00:02.00` and `00:04.00` scene changes plus `Silence`, `Dial tone`, and `Telephone` labels with RMS/ZCR measurements; native URL session `ses_d4d23cea5ffeekh6NDJyUqYrN3` passed with `TOOLS []`.
 - [x] Updated box documentation and this ledger with the follow-up evidence and final PIDs. Remaining limitation: scene detection can miss changes in continuous gameplay, and Omni/Nano can still approximate details when exact analysis is unavailable.
+
+## Public Ai Senses repository (2026-12-26)
+
+- [x] Created public GitHub repo https://github.com/fhody125-web/Ai-Senses and verified `PUBLIC` visibility.
+- [x] Pushed `main` commit `main` with 41 files: gateway, router, Windows launchers, verification scripts, tools, small test fixtures, and docs. Caches, logs, backups, virtualenvs, PID files, large media, model weights, and secrets were excluded.
+- [x] Linked this OpenChamber session to the repo and updated box documentation and persistent memory.

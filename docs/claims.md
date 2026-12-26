@@ -1,4 +1,6 @@
-# Claims ledger
+# Ai Senses claims ledger
+
+These notes record verification for the Ai Senses implementation. They are evidence for one setup, not a limit on the project's scope.
 
 - [x] Transparent GET /v1/models and POST /v1/chat/completions, streaming and non-streaming. Evidence: `MODELS_EQUAL True`; direct/gateway text and SSE responses.
 - [x] Preserve model/tools/sampling/other fields and response behavior; text/image parity. Evidence: `PARITY_OK`, `STREAM_OK` + `[DONE]`, same `get_status` call, exact image answer content; unit field-preservation assertions.
@@ -110,3 +112,10 @@ Remaining user action: retry the video attachment in OpenCode after the gateway 
 - [x] Native OpenChamber scene fixture session `ses_d4d24f804ffeF1JONah5Xc8PTn` returned exact `00:02.00` and `00:04.00` scene changes plus `Silence`, `Dial tone`, and `Telephone` labels with RMS/ZCR measurements; native URL session `ses_d4d23cea5ffeekh6NDJyUqYrN3` also passed with `TOOLS []`.
 - [x] Final follow-up services: Windows router PID 26720 and Omni PID 18012; box router PID 1564220 and Omni PID 1561137. Gateway PID 1539439 and Crucible/Nano PID 1525916 remained unchanged; temporary probe server and tunnels were stopped.
 - Remaining limitation: gateway scene detection can miss changes in continuous gameplay, and Omni/Nano can still approximate visual or audio details when no exact analysis is available. This is a precision improvement, not a larger-model replacement.
+
+## Public Ai Senses repository (2026-12-26)
+
+- [x] Created public GitHub repository `fhody125-web/Ai-Senses` at https://github.com/fhody125-web/Ai-Senses with description `Ai Senses - media gateway and Omni router code`.
+- [x] Pushed `main` commit `609825741d93484b1983d9c5ee62ee20db46d726`: 41 files containing the gateway, router, Windows launchers, verification scripts, tools, small test fixtures, and documentation. GitHub visibility was verified as `PUBLIC`.
+- [x] Bundle exclusions: caches, logs, backups, virtualenvs, PID files, large media, model weights, and secrets. The active OpenCode config was not duplicated; a sanitized provider example is included.
+- [x] Linked the OpenChamber session to the repository and recorded the repo in project memory.

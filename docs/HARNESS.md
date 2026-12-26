@@ -1,6 +1,8 @@
-# Harness-agnostic media gateway contract
+# Ai Senses harness contract
 
-The gateway is middleware between any harness and the Crucible/Nano engine. A harness sends ordinary audio/video parts; the gateway converts them into the text and images that Nano can consume, so the model handles sound and video in an Omni-like way without requiring an OpenCode plugin.
+Ai Senses provides middleware between different AI harnesses and media models. This document describes the contract used by one implementation; other models and harnesses can use the same ideas.
+
+The gateway is middleware between any harness and a media-capable model. A harness sends ordinary audio/video parts; the gateway converts them into text and images the model can consume.
 
 ## Supported media parts
 
@@ -90,3 +92,10 @@ The gateway is middleware between any harness and the Crucible/Nano engine. A ha
 - [x] Native OpenChamber scene fixture session `ses_d4d24f804ffeF1JONah5Xc8PTn` returned exact `00:02.00` and `00:04.00` scene changes plus `Silence`, `Dial tone`, and `Telephone` labels with RMS/ZCR measurements; native URL session `ses_d4d23cea5ffeekh6NDJyUqYrN3` also passed with `TOOLS []`.
 - [x] Final follow-up services: Windows router PID 26720 and Omni PID 18012; box router PID 1564220 and Omni PID 1561137. Gateway PID 1539439 and Crucible/Nano PID 1525916 remained unchanged; temporary probe server and tunnels were stopped.
 - Remaining limitation: gateway scene detection can miss changes in continuous gameplay, and Omni/Nano can still approximate visual or audio details when no exact analysis is available. This is a precision improvement, not a larger-model replacement.
+
+## Public Ai Senses repository (2026-12-26)
+
+- [x] Created public GitHub repository `fhody125-web/Ai-Senses` at https://github.com/fhody125-web/Ai-Senses with description `Ai Senses - media gateway and Omni router code`.
+- [x] Pushed `main` commit `609825741d93484b1983d9c5ee62ee20db46d726`: 41 files containing the gateway, router, Windows launchers, verification scripts, tools, small test fixtures, and documentation. GitHub visibility was verified as `PUBLIC`.
+- [x] Bundle exclusions: caches, logs, backups, virtualenvs, PID files, large media, model weights, and secrets. The active OpenCode config was not duplicated; a sanitized provider example is included.
+- [x] Linked the OpenChamber session to the repository and recorded the repo in project memory.
