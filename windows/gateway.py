@@ -32,13 +32,13 @@ MAX_REQUEST_BYTES = int(os.getenv("MAX_REQUEST_BYTES", str(128 * 1024 * 1024)))
 MAX_MEDIA_BYTES = int(os.getenv("MAX_MEDIA_BYTES", str(64 * 1024 * 1024)))
 MAX_AUDIO_SECONDS = float(os.getenv("MAX_AUDIO_SECONDS", "300"))
 MAX_VIDEO_SECONDS = float(os.getenv("MAX_VIDEO_SECONDS", "120"))
-VIDEO_FPS = max(0.1, float(os.getenv("VIDEO_FPS", "2")))
-VIDEO_MAX_FRAMES = max(2, int(os.getenv("VIDEO_MAX_FRAMES", os.getenv("VIDEO_FRAMES", "16"))))
-MIN_VIDEO_FRAMES = max(2, int(os.getenv("MIN_VIDEO_FRAMES", "4")))
+VIDEO_FPS = max(0.1, float(os.getenv("VIDEO_FPS", "4")))
+VIDEO_MAX_FRAMES = max(2, int(os.getenv("VIDEO_MAX_FRAMES", os.getenv("VIDEO_FRAMES", "32"))))
+MIN_VIDEO_FRAMES = max(2, int(os.getenv("MIN_VIDEO_FRAMES", "8")))
 VIDEO_SCENE_THRESHOLD = max(0.0, float(os.getenv("VIDEO_SCENE_THRESHOLD", "0.30")))
 VIDEO_SCENE_MAX = max(0, int(os.getenv("VIDEO_SCENE_MAX", "6")))
 VIDEO_PARALLEL = max(1, int(os.getenv("VIDEO_PARALLEL", "4")))
-VIDEO_WIDTH = max(160, int(os.getenv("VIDEO_WIDTH", "1024")))
+VIDEO_WIDTH = max(160, int(os.getenv("VIDEO_WIDTH", "1280")))
 AUDIO_WORDS_MAX = max(0, int(os.getenv("AUDIO_WORDS_MAX", "200")))
 AUDIO_METADATA = os.getenv("AUDIO_METADATA", "1") == "1"
 AUDIO_PITCH_MIN_RMS = max(0.0, float(os.getenv("AUDIO_PITCH_MIN_RMS", "0.02")))
@@ -54,8 +54,12 @@ MODELS_DIR = Path(os.getenv("MODELS_DIR", str(ROOT / "models")))
 VAD_PATH = MODELS_DIR / "silero_vad.onnx"
 YAMNET_PATH = MODELS_DIR / "yamnet.onnx"
 YAMNET_LABELS_PATH = MODELS_DIR / "yamnet_class_map.csv"
+AST_MODEL_PATH = MODELS_DIR / "ast" / "model_quantized.onnx"
+AST_CONFIG_PATH = MODELS_DIR / "ast" / "config.json"
+AST_PREPROCESSOR_PATH = MODELS_DIR / "ast" / "preprocessor_config.json"
+AST_ENABLED = os.getenv("AUDIO_AST_ENABLED", "1") == "1"
 WHISPER_DOWNLOAD_ROOT = MODELS_DIR / "whisper"
-CACHE_VERSION = "v4"
+CACHE_VERSION = "v5"
 SAMPLE_RATE = 16000
 
 
@@ -104,6 +108,70 @@ def run_command(args: list[str], stage: str, timeout: float = STAGE_TIMEOUT) -> 
         detail = result.stderr.decode("utf-8", "replace")[-2000:].strip()
         raise MediaError(f"{stage} failed: {detail or f'exit code {result.returncode}'}", 422, "preprocessing_failed", stage)
     return result
+
+
+def _kaldi_hz_to_mel(freq):
+    import numpy as np
+    return 1127.0 * np.log(1.0 + (freq / 700.0))
+
+
+def _kaldi_mel_to_hz(mels):
+    import numpy as np
+    return 700.0 * (np.exp(mels / 1127.0) - 1.0)
+
+
+def _create_triangular_filter_bank(fft_freqs, filter_freqs):
+    import numpy as np
+    filter_diff = np.diff(filter_freqs)
+    slopes = np.expand_dims(filter_freqs, 0) - np.expand_dims(fft_freqs, 1)
+    down_slopes = -slopes[:, :-2] / filter_diff[:-1]
+    up_slopes = slopes[:, 2:] / filter_diff[1:]
+    return np.maximum(np.zeros(1), np.minimum(down_slopes, up_slopes))
+
+
+def _ast_mel_filters():
+    import numpy as np
+    num_frequency_bins = 257
+    num_mel_filters = 128
+    mel_min = _kaldi_hz_to_mel(20)
+    mel_max = _kaldi_hz_to_mel(SAMPLE_RATE // 2)
+    mel_freqs = np.linspace(mel_min, mel_max, num_mel_filters + 2)
+    fft_bin_width = SAMPLE_RATE / ((num_frequency_bins - 1) * 2)
+    fft_freqs = _kaldi_hz_to_mel(fft_bin_width * np.arange(num_frequency_bins))
+    return _create_triangular_filter_bank(fft_freqs, mel_freqs)
+
+
+def _ast_features(samples, filters, mean, std):
+    import numpy as np
+    waveform = np.squeeze(np.asarray(samples, dtype=np.float32))
+    if waveform.ndim != 1 or waveform.size == 0:
+        return np.zeros((1, 1024, 128), dtype=np.float32)
+    if waveform.size < 400:
+        waveform = np.pad(waveform, (0, 400 - waveform.size))
+    waveform = waveform.astype(np.float64)
+    window = np.hanning(400).astype(np.float64)
+    frame_length = 400
+    hop_length = 160
+    fft_length = 512
+    num_frames = max(1, int(1 + np.floor((waveform.size - frame_length) / hop_length)))
+    spectrum = np.empty((num_frames, 257), dtype=np.complex64)
+    buffer = np.zeros(fft_length, dtype=np.float64)
+    for frame_index in range(num_frames):
+        timestep = frame_index * hop_length
+        buffer[:frame_length] = waveform[timestep:timestep + frame_length]
+        buffer[:frame_length] -= buffer[:frame_length].mean()
+        buffer[1:frame_length] -= 0.97 * buffer[:frame_length - 1]
+        buffer[0] *= 1 - 0.97
+        buffer[:frame_length] *= window
+        spectrum[frame_index] = np.fft.rfft(buffer)
+    power = np.abs(spectrum).astype(np.float64) ** 2
+    power = power.T
+    mel = np.maximum(1.192092955078125e-07, np.dot(filters.T, power))
+    logmel = np.log(mel).T[:1024]
+    padded = np.zeros((1024, 128), dtype=np.float64)
+    padded[:logmel.shape[0]] = logmel
+    normalized = (padded - mean) / (std * 2)
+    return normalized.astype(np.float32)[None, ...]
 
 
 def data_url_mime(url: str) -> str:
@@ -447,6 +515,7 @@ class MediaPipeline:
         self._whisper = None
         self._vad = None
         self._yamnet = None
+        self._ast = None
         self._labels: list[str] = []
         self.cleanup_cache()
 
@@ -476,7 +545,7 @@ class MediaPipeline:
             raise MediaError(f"Media exceeds the {MAX_MEDIA_BYTES}-byte limit.", 413, "media_too_large")
         media_hash = hashlib.sha256(media.data).hexdigest()
         cache_config = "|".join([
-            CACHE_VERSION, WHISPER_MODEL, str(VIDEO_FPS), str(VIDEO_MAX_FRAMES), str(MIN_VIDEO_FRAMES),
+            CACHE_VERSION, WHISPER_MODEL, str(VIDEO_FPS), str(VIDEO_MAX_FRAMES), str(MIN_VIDEO_FRAMES), str(VIDEO_WIDTH), str(int(AST_ENABLED)),
             str(VIDEO_SCENE_THRESHOLD), str(VIDEO_SCENE_MAX), str(VIDEO_PARALLEL), str(AUDIO_WORDS_MAX),
             str(int(AUDIO_METADATA)), str(AUDIO_PITCH_MIN_RMS), str(AUDIO_PITCH_MIN_CONFIDENCE), media.kind, media.mime,
         ])
@@ -695,7 +764,7 @@ class MediaPipeline:
         confidence = float(autocorrelation[lag] / autocorrelation[0])
         return SAMPLE_RATE / lag, confidence
 
-    def _classify(self, segment) -> list[dict]:
+    def _classify_yamnet(self, segment) -> list[dict]:
         import numpy as np
         with stage_timeout(STAGE_TIMEOUT, "yamnet"):
             session, labels = self._load_yamnet()
@@ -732,6 +801,65 @@ class MediaPipeline:
                 if len(selected) == 3:
                     break
             return selected
+
+    def _load_ast(self):
+        if self._ast is None:
+            if not AST_MODEL_PATH.is_file() or not AST_CONFIG_PATH.is_file() or not AST_PREPROCESSOR_PATH.is_file():
+                raise MediaError("AST sound classifier is not installed.", 503, "audio_classifier_unavailable")
+            import onnxruntime as ort
+            session = ort.InferenceSession(str(AST_MODEL_PATH), providers=["CPUExecutionProvider"], intra_op_num_threads=4, inter_op_num_threads=1)
+            with AST_CONFIG_PATH.open(encoding="utf-8") as handle:
+                config = json.load(handle)
+            labels = [config["id2label"][str(index)] for index in range(len(config["id2label"]))]
+            with AST_PREPROCESSOR_PATH.open(encoding="utf-8") as handle:
+                preprocessor = json.load(handle)
+            self._ast = (session, labels, _ast_mel_filters(), preprocessor)
+        return self._ast
+
+    def _classify_ast(self, segment) -> list[dict]:
+        import numpy as np
+        with stage_timeout(STAGE_TIMEOUT, "ast"):
+            session, labels, filters, preprocessor = self._load_ast()
+            samples = np.asarray(segment, dtype=np.float32)
+            if samples.size == 0:
+                return []
+            chunk_size = 10 * SAMPLE_RATE
+            logits = []
+            for start in range(0, samples.size, chunk_size):
+                features = _ast_features(samples[start:start + chunk_size], filters, preprocessor["mean"], preprocessor["std"])
+                output = session.run(None, {"input_values": features})[0]
+                logits.append(np.asarray(output)[0])
+            if not logits:
+                return []
+            mean_logits = np.mean(np.stack(logits), axis=0)
+            scores = 1.0 / (1.0 + np.exp(-np.clip(mean_logits, -80, 80)))
+            order = np.argsort(scores)[::-1]
+            speech_labels = {"speech", "child speech, kid speaking", "conversation", "narration, monologue", "babbling", "speech synthesizer", "shout"}
+            selected = []
+            for index in order:
+                if index >= len(labels):
+                    continue
+                label = labels[index]
+                if label.lower() in speech_labels:
+                    continue
+                score = float(scores[index])
+                if score < 0.05 and selected:
+                    continue
+                selected.append({"label": label, "score": round(score, 3)})
+                if len(selected) == 3:
+                    break
+            return selected
+
+    def _classify(self, segment) -> list[dict]:
+        if AST_ENABLED:
+            try:
+                labels = self._classify_ast(segment)
+                if labels:
+                    log("audio_classifier", model="ast", labels=len(labels))
+                    return labels
+            except Exception as exc:
+                log("audio_classifier_fallback", error=repr(exc))
+        return self._classify_yamnet(segment)
 
     def _probe(self, path: Path) -> dict:
         with stage_timeout(STAGE_TIMEOUT, "ffprobe"):

@@ -44,7 +44,9 @@ MEDIA_EXTENSION_MIMES = {
 }
 MEDIA_URL_PATTERN = re.compile(r"https?://[^\s<>\"']+\.(?:mp4|mkv|mov|webm|avi|wav|mp3|ogg|flac|m4a|aac)(?:\?[^\s<>\"']*)?", re.IGNORECASE)
 PATH_NOTE_PATTERN = re.compile(r"File (?:on|saved on) disk:\s*(?P<path>.+?)\s+\((?P<size>[^)]+)\)", re.IGNORECASE)
-COMPRESS_MEDIA_MIN_BYTES = max(1024, int(os.getenv("COMPRESS_MEDIA_MIN_BYTES", str(16 * 1024 * 1024))))
+COMPRESS_MEDIA_MIN_BYTES = max(1024, int(os.getenv("COMPRESS_MEDIA_MIN_BYTES", str(32 * 1024 * 1024))))
+COMPRESSION_VIDEO_WIDTH = max(160, int(os.getenv("COMPRESSION_VIDEO_WIDTH", "960")))
+COMPRESSION_VIDEO_FPS = max(1, float(os.getenv("COMPRESSION_VIDEO_FPS", "30")))
 COMPRESSION_TIMEOUT = float(os.getenv("COMPRESSION_TIMEOUT", "300"))
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", shutil.which("ffmpeg") or "ffmpeg")
 COMPRESSION_CACHE_MAX = max(1, int(os.getenv("COMPRESSION_CACHE_MAX", "16")))
@@ -109,7 +111,7 @@ def compress_media(media: gateway.MediaInput) -> gateway.MediaInput:
     if media.kind not in ("audio", "video"):
         return media
     media_hash = hashlib.sha256(media.data).hexdigest()
-    key = media_hash + media.kind + media.mime
+    key = media_hash + media.kind + media.mime + str(COMPRESSION_VIDEO_WIDTH) + str(COMPRESSION_VIDEO_FPS)
     with COMPRESSION_LOCK:
         cached = COMPRESSION_CACHE.get(key)
         if cached is not None:
@@ -121,7 +123,7 @@ def compress_media(media: gateway.MediaInput) -> gateway.MediaInput:
         if media.kind == "video":
             output = workdir / "compressed.mp4"
             output_mime = "video/mp4"
-            command = [FFMPEG_PATH, "-nostdin", "-y", "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?", "-vf", "scale=640:-2,fps=24", "-c:v", "libx264", "-crf", "30", "-preset", "veryfast", "-c:a", "aac", "-b:a", "96k", str(output)]
+            command = [FFMPEG_PATH, "-nostdin", "-y", "-i", str(input_path), "-map", "0:v:0", "-map", "0:a?", "-vf", f"scale={COMPRESSION_VIDEO_WIDTH}:-2,fps={COMPRESSION_VIDEO_FPS:g}", "-c:v", "libx264", "-crf", "30", "-preset", "veryfast", "-c:a", "aac", "-b:a", "96k", str(output)]
         else:
             output = workdir / "compressed.ogg"
             output_mime = "audio/ogg"
@@ -141,7 +143,7 @@ def compress_media(media: gateway.MediaInput) -> gateway.MediaInput:
         if len(COMPRESSION_CACHE) >= COMPRESSION_CACHE_MAX:
             COMPRESSION_CACHE.pop(next(iter(COMPRESSION_CACHE)))
         COMPRESSION_CACHE[key] = compressed
-    log("media_compressed", media_hash=media_hash, kind=media.kind, original_bytes=len(media.data), compressed_bytes=len(raw))
+    log("media_compressed", media_hash=media_hash, kind=media.kind, original_bytes=len(media.data), compressed_bytes=len(raw), width=COMPRESSION_VIDEO_WIDTH, fps=COMPRESSION_VIDEO_FPS)
     return compressed
 
 

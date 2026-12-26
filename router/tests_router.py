@@ -102,4 +102,6 @@ media_tools = {"messages": [{"role": "user", "content": [{"type": "text", "text"
 check(router.media_description_request(media_tools), "Media description request detection")
 stripped_tools = router.strip_media_tools(media_tools)
 check("tools" not in stripped_tools and "tool_choice" not in stripped_tools, "Nano media requests strip tool loop")
+check(router.COMPRESSION_VIDEO_WIDTH >= 960, "router compression width increased")
+check(router.COMPRESSION_VIDEO_FPS >= 30, "router compression fps increased")
 print("ROUTER_UNIT_TESTS_PASS")
