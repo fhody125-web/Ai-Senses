@@ -10,7 +10,7 @@ Ai Senses provides media preprocessing, proxying, routing, caching, service laun
 
 ## Vision and audio capabilities
 
-The pipeline gives a vision model the ability to process video and sound. Video is converted into timestamped frames using adaptive sampling and scene-change detection, while audio is converted into transcripts and sound labels using AST, with YAMNet as a fallback. The default pipeline samples up to 32 frames at 4 fps and 1280px width.
+The pipeline gives a vision model the ability to process video and sound. Video is converted into timestamped frames using adaptive sampling and scene-change detection, while audio is converted into transcripts and sound labels using AST, with YAMNet as a fallback. The default pipeline samples up to 32 frames at 4 fps and 1280px width. Video inputs are normalized before local inference, repeated questions about the same media reuse cached analysis, and tool calls are disabled during media answers so follow-ups stay direct.
 
 The router can also load local path notes and HTTP/video URL references, combine media-model descriptions with deterministic scene and audio analysis, and produce a final answer through another model.
 

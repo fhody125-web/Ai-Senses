@@ -31,7 +31,7 @@ FALLBACK_PORT = int(os.getenv("FALLBACK_PORT", "8780"))
 ROUTER_HOST = os.getenv("ROUTER_HOST", "0.0.0.0")
 ROUTER_PORT = int(os.getenv("ROUTER_PORT", "8781"))
 OMNI_MODEL = os.getenv("OMNI_MODEL", "LiquidAI/LFM3-Omni-2B-GGUF:Q4_K_M")
-OMNI_TIMEOUT = float(os.getenv("OMNI_TIMEOUT", "180"))
+OMNI_TIMEOUT = float(os.getenv("OMNI_TIMEOUT", "90"))
 ROUTER_CACHE_MAX = max(1, int(os.getenv("ROUTER_CACHE_MAX", "32")))
 MEDIA_INSTRUCTION = "You are answering a media understanding request. Use the Omni media description as authoritative evidence. Do not use tools or inspect the media file again. Return a concise description of what is visible and audible."
 MAX_REFERENCE_BYTES = max(1024, int(os.getenv("MAX_REFERENCE_BYTES", str(512 * 1024 * 1024))))
@@ -174,7 +174,7 @@ class OmniClient:
                 connection.close()
 
     def describe(self, media: gateway.MediaInput, prompt: str) -> dict:
-        if media.kind in ("audio", "video") and len(media.data) >= COMPRESS_MEDIA_MIN_BYTES:
+        if media.kind == "video" or (media.kind == "audio" and len(media.data) >= COMPRESS_MEDIA_MIN_BYTES):
             media = compress_media(media)
         media_hash = hashlib.sha256(media.data).hexdigest()
         analysis = ""
@@ -197,7 +197,7 @@ class OmniClient:
             "messages": [{"role": "user", "content": [{"type": "text", "text": prompt}, part]}],
             "stream": False,
             "temperature": 0,
-            "max_tokens": 1024,
+            "max_tokens": 2048 if media.kind == "video" else 1024,
         }
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         connection = None
@@ -236,7 +236,7 @@ def omni_prompt(kind: str) -> str:
     if kind == "audio":
         return "Return JSON with transcript, background_sounds, sound_events, and audio_description. Base every answer only on what can be heard."
     if kind == "video":
-        return "Describe all visual scenes, scene changes, and audio in the video. Return JSON with scene_changes as a list of timestamps in seconds and descriptions, plus audio_description and visual_description."
+        return "Describe the video in detail. List the visible actions and UI steps in chronological order, scene changes, and audio. Return JSON with scene_changes as a list of timestamps in seconds and descriptions, plus audio_description and a detailed visual_description."
     return "Return JSON with visual_description and audio_description. Base every answer only on what can be seen."
 
 
@@ -627,12 +627,9 @@ class OmniRouterHandler(gateway.GatewayHandler):
                 log("router_direct", request_id=request_id, stream=stream)
                 self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", raw, stream)
                 return
-            user_text = chat_user_text(payload)
-            descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind) + "\n" + user_text) for media_item in media]
+            descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
             texts = [description_text(item) for item in descriptions]
-            modified = with_media_instruction(replace_placeholders(prepared, texts))
-            if media_description_request(payload):
-                modified = strip_media_tools(modified)
+            modified = strip_media_tools(with_media_instruction(replace_placeholders(prepared, texts)))
             body = json.dumps(modified, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             log("router_omni_chat", request_id=request_id, media=len(media), stream=stream)
             self.proxy_to(NANO_HOST, NANO_PORT, "/v1/chat/completions", body, stream)
@@ -658,13 +655,10 @@ class OmniRouterHandler(gateway.GatewayHandler):
                 body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
                 self.proxy_gemini_nano(model, body, streaming)
                 return
-            user_text = gemini_user_text(payload)
-            descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind) + "\n" + user_text) for media_item in media]
+            descriptions = [OMNI.describe(media_item, omni_prompt(media_item.kind)) for media_item in media]
             texts = [description_text(item) for item in descriptions]
             openai_payload = gateway.gemini_request_to_openai(replaced, model, None, request_id, stream=streaming)
-            openai_payload = with_media_instruction(replace_placeholders(openai_payload, texts))
-            if media_description_request(payload):
-                openai_payload = strip_media_tools(openai_payload)
+            openai_payload = strip_media_tools(with_media_instruction(replace_placeholders(openai_payload, texts)))
             body = json.dumps(openai_payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
             log("router_omni_gemini", request_id=request_id, media=len(media), stream=streaming)
             self.proxy_gemini_nano(model, body, streaming)
