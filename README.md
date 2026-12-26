@@ -4,7 +4,7 @@ Ai Senses is a collection of tools for giving AI systems better context from aud
 
 I built it because handing a model a media file is not always enough. The useful part is turning that file into something the model can reason about: timestamped frames, transcripts, sound labels, and descriptions it can trust.
 
-The repo contains the middleware, router, service launchers, tests, and notes from that work. Crucible, Nano, Omni, and OpenChamber were part of the development path, but they are examples—not the limits of the project.
+The repo contains the middleware, router, service launchers, and tests from that work. Crucible, Nano, Omni, and OpenChamber were part of the development path, but they are examples—not the limits of the project.
 
 Repository: https://github.com/fhody125-web/Ai-Senses
 
@@ -15,12 +15,13 @@ Repository: https://github.com/fhody125-web/Ai-Senses
 - `windows/`: Windows copies and PowerShell service launchers.
 - `verification/`: fallback, structured-output, and OpenChamber probe scripts.
 - `tools/`: configuration and documentation maintenance scripts.
-- `docs/`: the working guide and supporting project notes. Older implementation notes are kept under `docs/history/`.
 - `config/`: a sanitized provider example; the active config is not duplicated.
 
 ## How the pieces fit
 
-A harness sends text or media to the gateway. The gateway turns audio and video into text and images that a model can use. The router can also find media references in prompts, load large files or HTTP/video URLs, and combine a small media model's description with deterministic scene and audio analysis before asking another model for the final answer.
+A harness sends text or media to the gateway. The gateway turns audio and video into text and images that a model can use.
+
+This gives a vision model the ability to process video and sound: video becomes timestamped frames, and audio becomes transcripts and sound labels. The router can also find media references in prompts, load large files or HTTP/video URLs, and combine a small media model's description with deterministic scene and audio analysis before asking another model for the final answer.
 
 The same building blocks can be used with different models and harnesses. No particular model or chat application defines the project.
 
@@ -36,4 +37,4 @@ The verification scripts expect the original local models, media fixtures, and s
 
 ## Exclusions and limitations
 
-Caches, logs, backups, virtualenvs, PID files, large media, model weights, and secrets are excluded. Small models can still approximate details when scene detection or exact audio analysis is unavailable. See `docs/` for the working guide and `docs/history/` for the original implementation notes.
+Caches, logs, backups, virtualenvs, PID files, large media, model weights, and secrets are excluded. Small models can still approximate details when scene detection or exact audio analysis is unavailable.
