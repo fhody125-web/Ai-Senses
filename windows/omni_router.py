@@ -50,6 +50,7 @@ COMPRESSION_VIDEO_FPS = max(1, float(os.getenv("COMPRESSION_VIDEO_FPS", "30")))
 COMPRESSION_TIMEOUT = float(os.getenv("COMPRESSION_TIMEOUT", "300"))
 FFMPEG_PATH = os.getenv("FFMPEG_PATH", shutil.which("ffmpeg") or "ffmpeg")
 COMPRESSION_CACHE_MAX = max(1, int(os.getenv("COMPRESSION_CACHE_MAX", "16")))
+VIEW_MEDIA_DEFAULT_FRAMES = max(1, int(os.getenv("VIEW_MEDIA_DEFAULT_FRAMES", "8")))
 COMPRESSION_CACHE: dict[str, gateway.MediaInput] = {}
 COMPRESSION_LOCK = threading.Lock()
 
@@ -152,11 +153,12 @@ class OmniClient:
         self.cache: dict[str, dict] = {}
         self.lock = threading.Lock()
 
-    def gateway_analysis(self, media: gateway.MediaInput) -> str:
-        if media.kind not in ("audio", "video"):
-            return ""
+    def gateway_packet(self, media: gateway.MediaInput) -> dict:
+        if media.kind not in ("audio", "video", "image"):
+            return {"parts": [], "text": ""}
+        prompt_text = "Analyze the media."
         part = self.media_part(media)
-        payload = {"messages": [{"role": "user", "content": [{"type": "text", "text": "Describe the media."}, part]}]}
+        payload = {"messages": [{"role": "user", "content": [{"type": "text", "text": prompt_text}, part]}]}
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         connection = None
         try:
@@ -164,14 +166,19 @@ class OmniClient:
             raw = response.read()
             if response.status != 200:
                 raise RuntimeError(f"Gateway analysis returned HTTP {response.status}: {raw.decode('utf-8', 'replace')[-1000:]}")
-            text = packet_text(json.loads(raw))
-            if not text:
-                raise RuntimeError("Gateway analysis returned no text.")
-            log("gateway_analysis", media_hash=hashlib.sha256(media.data).hexdigest(), kind=media.kind, bytes=len(media.data))
-            return text
+            packet = json.loads(raw)
+            parts = [item for item in packet.get("parts", []) if isinstance(item, dict) and not (item.get("type") == "text" and item.get("text") == prompt_text)]
+            text = "\n".join(item["text"] for item in parts if isinstance(item.get("text"), str))
+            if not parts or (media.kind in ("audio", "video") and not text):
+                raise RuntimeError("Gateway analysis returned no media data.")
+            log("gateway_analysis", media_hash=hashlib.sha256(media.data).hexdigest(), kind=media.kind, bytes=len(media.data), parts=len(parts))
+            return {"parts": parts, "text": text}
         finally:
             if connection:
                 connection.close()
+
+    def gateway_analysis(self, media: gateway.MediaInput) -> str:
+        return self.gateway_packet(media)["text"]
 
     def describe(self, media: gateway.MediaInput, prompt: str) -> dict:
         if media.kind == "video" or (media.kind == "audio" and len(media.data) >= COMPRESS_MEDIA_MIN_BYTES):
@@ -538,21 +545,117 @@ def strip_media_tools(payload: dict) -> dict:
 
 
 DIRECT_MEDIA_NOTE = "[Earlier media attachment omitted from this text-only follow-up.]"
-OMNI_MEDIA_TOOL = {
+VIEW_MEDIA_TOOL = {
     "type": "function",
     "function": {
-        "name": "omni_media",
-        "description": "Inspect a previously attached video, audio file, or image with the local Omni media model. Use this for follow-up questions about earlier media when the available conversation is insufficient or may be wrong. Provide a specific question or focus.",
+        "name": "view_media",
+        "description": "Inspect previously attached video frames or images visually yourself. Use this for specific static visual questions about earlier media, such as text, objects, colors, UI, layout, or details visible in frames. Pass `time` in seconds when the user refers to a specific moment; omit `time` to inspect a small evenly sampled set of frames across the whole media. For motion, timing, or sound/audio, use omni_media instead.",
         "parameters": {
             "type": "object",
             "properties": {
-                "question": {"type": "string", "description": "Specific question or visual/audio detail to inspect in the previously attached media."},
+                "question": {"type": "string", "description": "Specific visual detail to look for in the previously attached media."},
+                "time": {"type": "number", "description": "Optional timestamp in seconds of the video frame to inspect, for example 14.5. Omit to inspect sampled frames across the whole video."},
             },
             "required": ["question"],
         },
     },
 }
-OMNI_MEDIA_TOOL_INSTRUCTION = "You can call the omni_media tool when the user asks about a previously attached video, audio file, or image and you need a fresh, focused analysis from the local Omni media model. Pass a specific question. Do not call it for unrelated questions."
+OMNI_MEDIA_TOOL = {
+    "type": "function",
+    "function": {
+        "name": "omni_media",
+        "description": "Analyze motion, temporal changes, or sound/audio from previously attached media using the local Omni media model. Use only for follow-up questions involving motion, timing, scene changes, or sound/audio that cannot be answered from static frames.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "description": "Specific motion, timing, or sound/audio detail to inspect in the previously attached media."},
+            },
+            "required": ["question"],
+        },
+    },
+}
+OMNI_MEDIA_TOOL_INSTRUCTION = "You have earlier media in this conversation. For specific static visual questions, call view_media to inspect the frames yourself. Call omni_media only when the question involves motion, timing, changes over time, or sound/audio. Do not call either tool for unrelated questions."
+
+
+def tool_arguments(arguments) -> dict:
+    if isinstance(arguments, str):
+        try:
+            arguments = json.loads(arguments)
+        except Exception:
+            arguments = {"question": arguments}
+    return arguments if isinstance(arguments, dict) else {}
+
+
+def parse_media_time(value) -> float | None:
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    text = str(value).strip().lower().rstrip("s")
+    try:
+        return max(0.0, float(text))
+    except Exception:
+        pass
+    try:
+        total = 0.0
+        for part in text.split(":"):
+            total = total * 60 + float(part)
+        return max(0.0, total)
+    except Exception:
+        return None
+
+
+def select_visual_parts(packet: dict, requested_times: list[float]) -> list[dict]:
+    parts = packet.get("parts") or []
+    header = []
+    frames = []
+    current_label = None
+    label_pattern = re.compile(r"^\[Video frame,\s*([0-9:.]+)\]\s*(.*)$")
+    for part in parts:
+        if not isinstance(part, dict):
+            continue
+        if part.get("type") == "image_url":
+            if current_label is not None:
+                frames.append({"timestamp": current_label[0], "label": current_label[1], "image": copy.deepcopy(part)})
+            else:
+                header.append(copy.deepcopy(part))
+        elif isinstance(part.get("text"), str):
+            match = label_pattern.match(part["text"])
+            if match:
+                timestamp = parse_media_time(match.group(1))
+                current_label = (timestamp if timestamp is not None else 0.0, copy.deepcopy(part))
+            else:
+                header.append(copy.deepcopy(part))
+        else:
+            header.append(copy.deepcopy(part))
+    if not frames:
+        return copy.deepcopy(parts)
+    result = copy.deepcopy(header)
+    if requested_times:
+        seen = set()
+        for requested in requested_times:
+            best = min(frames, key=lambda item: abs(item["timestamp"] - requested))
+            key = round(best["timestamp"], 3)
+            if key in seen:
+                continue
+            seen.add(key)
+            result.append({"type": "text", "text": f"[Requested {requested:g}s; nearest sampled frame at {best['timestamp']:g}s]"})
+            result.append(best["label"])
+            result.append(best["image"])
+        return result
+    limit = min(len(frames), VIEW_MEDIA_DEFAULT_FRAMES)
+    if limit >= len(frames):
+        chosen = frames
+    elif limit == 1:
+        chosen = [frames[0]]
+    else:
+        indices = [round(index * (len(frames) - 1) / (limit - 1)) for index in range(limit)]
+        chosen = [frames[index] for index in sorted(set(indices))]
+    for frame in chosen:
+        result.append({"type": "text", "text": f"[Selected sampled frame at {frame['timestamp']:g}s]"})
+        result.append(frame["label"])
+        result.append(frame["image"])
+    return result
 
 
 def with_system_text(payload: dict, text: str) -> dict:
@@ -574,13 +677,11 @@ def with_system_text(payload: dict, text: str) -> dict:
     return result
 
 
-def add_omni_media_tool(payload: dict) -> dict:
+def add_media_tools(payload: dict) -> dict:
     result = with_system_text(payload, OMNI_MEDIA_TOOL_INSTRUCTION)
+    added = [copy.deepcopy(VIEW_MEDIA_TOOL), copy.deepcopy(OMNI_MEDIA_TOOL)]
     tools = result.get("tools")
-    if isinstance(tools, list):
-        result["tools"] = list(tools) + [copy.deepcopy(OMNI_MEDIA_TOOL)]
-    else:
-        result["tools"] = [copy.deepcopy(OMNI_MEDIA_TOOL)]
+    result["tools"] = (list(tools) + added) if isinstance(tools, list) else added
     return result
 
 
@@ -785,13 +886,7 @@ class OmniRouterHandler(gateway.GatewayHandler):
                 connection.close()
 
     def run_omni_media_tool(self, original_payload: dict, protocol: str, arguments, request_id: str) -> str:
-        if isinstance(arguments, str):
-            try:
-                arguments = json.loads(arguments)
-            except Exception:
-                arguments = {"question": arguments}
-        if not isinstance(arguments, dict):
-            arguments = {}
+        arguments = tool_arguments(arguments)
         question = str(arguments.get("question") or "").strip() or "Describe the details relevant to the current follow-up question."
         started = time.monotonic()
         try:
@@ -813,6 +908,55 @@ class OmniRouterHandler(gateway.GatewayHandler):
             log("router_media_tool_error", request_id=request_id, protocol=protocol, error=repr(exc))
             return f"Omni media analysis failed: {exc}"
 
+    def complete_with_visual_media(self, original_payload: dict, protocol: str, request_id: str, openai_payload: dict, view_calls: list, omni_calls: list) -> dict:
+        started = time.monotonic()
+        media = []
+        packets = []
+        try:
+            if protocol == "gemini":
+                _, media = prepare_gemini_references(original_payload)
+            else:
+                _, media = prepare_chat_references(original_payload)
+            for item in media:
+                packets.append(OMNI.gateway_packet(item))
+        except Exception as exc:
+            log("router_media_view_error", request_id=request_id, protocol=protocol, error=repr(exc))
+        questions = []
+        requested_times = []
+        for call in view_calls:
+            args = tool_arguments((call.get("function") or {}).get("arguments"))
+            question = str(args.get("question") or "").strip()
+            requested_time = parse_media_time(args.get("time"))
+            if question:
+                questions.append(question)
+            if requested_time is not None:
+                requested_times.append(requested_time)
+        omni_results = []
+        for call in omni_calls:
+            omni_results.append(self.run_omni_media_tool(original_payload, protocol, (call.get("function") or {}).get("arguments"), request_id))
+        content = [{"type": "text", "text": "Earlier media inspection requested by the model." + (" Questions: " + " | ".join(questions) if questions else "")}]
+        frame_count = 0
+        for packet in packets:
+            for part in select_visual_parts(packet, requested_times):
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    frame_count += 1
+                content.append(copy.deepcopy(part))
+        if omni_results:
+            content.append({"type": "text", "text": "Omni motion/audio analysis:\n" + "\n\n".join(omni_results)})
+        if not packets and not omni_results:
+            content.append({"type": "text", "text": "No earlier media data was available to inspect."})
+        content.append({"type": "text", "text": "Use the supplied media frames and analysis to answer the user's latest question directly. Do not call or mention tools."})
+        messages = copy.deepcopy(openai_payload.get("messages") or [])
+        messages.append({"role": "user", "content": content})
+        next_payload = copy.deepcopy(openai_payload)
+        next_payload["messages"] = messages
+        next_payload.pop("tools", None)
+        next_payload.pop("tool_choice", None)
+        next_payload["stream"] = False
+        next_payload.pop("stream_options", None)
+        log("router_media_view_followup", request_id=request_id, protocol=protocol, media=len(media), view_calls=len(view_calls), omni_calls=len(omni_calls), times=requested_times, frames=frame_count, duration_ms=round((time.monotonic() - started) * 1000, 1))
+        return self.call_nano_json(next_payload)
+
     def complete_with_media_tool(self, original_payload: dict, model: str, protocol: str, request_id: str) -> dict:
         if protocol == "gemini":
             direct_payload = strip_gemini_media_for_direct(original_payload)
@@ -824,17 +968,21 @@ class OmniRouterHandler(gateway.GatewayHandler):
             openai_payload.pop("stream_options", None)
             if model:
                 openai_payload["model"] = model
-        openai_payload = add_omni_media_tool(openai_payload)
+        openai_payload = add_media_tools(openai_payload)
         response_json = self.call_nano_json(openai_payload)
         message = (response_json.get("choices") or [{}])[0].get("message") or {}
         tool_calls = message.get("tool_calls") or []
-        synthetic = [call for call in tool_calls if isinstance(call, dict) and (call.get("function") or {}).get("name") == "omni_media"]
+        synthetic = [call for call in tool_calls if isinstance(call, dict) and (call.get("function") or {}).get("name") in ("view_media", "omni_media")]
         if not synthetic:
             return response_json
-        log("router_media_tool_request", request_id=request_id, protocol=protocol, calls=len(synthetic))
+        view_calls = [call for call in synthetic if (call.get("function") or {}).get("name") == "view_media"]
+        omni_calls = [call for call in synthetic if (call.get("function") or {}).get("name") == "omni_media"]
+        log("router_media_tool_request", request_id=request_id, protocol=protocol, view_calls=len(view_calls), omni_calls=len(omni_calls))
+        if view_calls:
+            return self.complete_with_visual_media(original_payload, protocol, request_id, openai_payload, view_calls, omni_calls)
         messages = list(openai_payload.get("messages") or [])
         assistant_calls = []
-        for call in synthetic:
+        for call in omni_calls:
             call_copy = copy.deepcopy(call)
             if not call_copy.get("id"):
                 call_copy["id"] = f"call_{uuid.uuid4().hex[:24]}"

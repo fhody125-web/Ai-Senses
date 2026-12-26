@@ -49,9 +49,15 @@ print("SECOND_SECONDS", second_seconds, "HAS_TOOL_CALL", second_call, "TEXT", se
 assert second_text and not second_call, "follow-up should be a final answer without tool calls"
 assert second_seconds < 60, f"follow-up too slow: {second_seconds}s"
 
-third_contents = second_contents + [{"role": "model", "parts": [{"text": second_text}]}, {"role": "user", "parts": [{"text": "Reply with exactly DIRECT_TEXT_OK."}]}]
-third_text, third_call, third_seconds = post({"contents": third_contents, "tools": TOOLS, "generationConfig": {"maxOutputTokens": 128, "temperature": 0}})
-print("THIRD_SECONDS", third_seconds, "HAS_TOOL_CALL", third_call, "TEXT", third_text[:300])
-assert "DIRECT_TEXT_OK" in third_text and not third_call, "unrelated follow-up should answer directly"
-assert third_seconds < 20, f"unrelated follow-up too slow: {third_seconds}s"
+third_contents = second_contents + [{"role": "model", "parts": [{"text": second_text}]}, {"role": "user", "parts": [{"text": "At 00:14, what exact code text is highlighted in the editor? Inspect that frame."}]}]
+third_text, third_call, third_seconds = post({"contents": third_contents, "tools": TOOLS, "generationConfig": {"maxOutputTokens": 512, "temperature": 0}})
+print("VISUAL_SECONDS", third_seconds, "HAS_TOOL_CALL", third_call, "TEXT", third_text[:500])
+assert len(third_text.strip()) >= 40 and not third_call, "visual follow-up should answer without leaking a tool call"
+assert third_seconds < 60, f"visual follow-up too slow: {third_seconds}s"
+
+fourth_contents = third_contents + [{"role": "model", "parts": [{"text": third_text}]}, {"role": "user", "parts": [{"text": "Reply with exactly DIRECT_TEXT_OK."}]}]
+fourth_text, fourth_call, fourth_seconds = post({"contents": fourth_contents, "tools": TOOLS, "generationConfig": {"maxOutputTokens": 128, "temperature": 0}})
+print("DIRECT_SECONDS", fourth_seconds, "HAS_TOOL_CALL", fourth_call, "TEXT", fourth_text[:300])
+assert "DIRECT_TEXT_OK" in fourth_text and not fourth_call, "unrelated follow-up should answer directly"
+assert fourth_seconds < 20, f"unrelated follow-up too slow: {fourth_seconds}s"
 print("OBJECT_BROWSER_REGRESSION_PASS")

@@ -120,10 +120,13 @@ check(not router.gemini_has_media(stripped_gemini), "Direct Gemini turn omits hi
 converted_direct = gateway.gemini_request_to_openai(stripped_gemini, "nano", None, "test", stream=False)
 check("tools" in converted_direct and converted_direct["tools"][0]["function"]["name"] == "shell", "Direct Gemini turn keeps tools")
 check(any(router.DIRECT_MEDIA_NOTE in part.get("text", "") for message in converted_direct["messages"] for part in message.get("content", []) if isinstance(part, dict)), "Direct Gemini turn marks omitted history media")
-with_media_tool = router.add_omni_media_tool(converted_direct)
+with_media_tool = router.add_media_tools(converted_direct)
+check(any(tool["function"]["name"] == "view_media" for tool in with_media_tool["tools"]), "Gemini history media adds view_media tool")
 check(any(tool["function"]["name"] == "omni_media" for tool in with_media_tool["tools"]), "Gemini history media adds omni_media tool")
-check(any(tool["function"]["name"] == "shell" for tool in with_media_tool["tools"]), "Gemini omni_media tool preserves existing tools")
-check(router.OMNI_MEDIA_TOOL_INSTRUCTION in with_media_tool["messages"][0]["content"], "Gemini omni_media tool instruction is added")
+check(any(tool["function"]["name"] == "shell" for tool in with_media_tool["tools"]), "Gemini media tools preserve existing tools")
+view_tool = next(tool for tool in with_media_tool["tools"] if tool["function"]["name"] == "view_media")
+check("time" in view_tool["function"]["parameters"]["properties"], "view_media exposes frame time parameter")
+check(router.OMNI_MEDIA_TOOL_INSTRUCTION in with_media_tool["messages"][0]["content"], "Media tool instruction is added")
 gemini_new_media = copy.deepcopy(gemini_history)
 gemini_new_media["contents"][-1]["parts"].append(inline_video)
 check(router.gemini_latest_turn_has_media(gemini_new_media), "New Gemini media is detected in the latest turn")
@@ -139,10 +142,38 @@ stripped_chat = router.strip_chat_media_for_direct(chat_history)
 check(not any(router.chat_part_is_media(part) for part in stripped_chat["messages"][0]["content"]), "Direct chat turn omits historical media")
 check(stripped_chat["tools"] == chat_history["tools"], "Direct chat turn keeps tools")
 check(any(part.get("text") == router.DIRECT_MEDIA_NOTE for part in stripped_chat["messages"][0]["content"]), "Direct chat turn marks omitted history media")
-chat_with_media_tool = router.add_omni_media_tool(stripped_chat)
+chat_with_media_tool = router.add_media_tools(stripped_chat)
+check(any(tool["function"]["name"] == "view_media" for tool in chat_with_media_tool["tools"]), "Chat history media adds view_media tool")
 check(any(tool["function"]["name"] == "omni_media" for tool in chat_with_media_tool["tools"]), "Chat history media adds omni_media tool")
-check(any(tool.get("function", {}).get("name") == "shell" for tool in chat_with_media_tool["tools"]), "Chat omni_media tool preserves existing tools")
+check(any(tool.get("function", {}).get("name") == "shell" for tool in chat_with_media_tool["tools"]), "Chat media tools preserve existing tools")
 chat_new_media = copy.deepcopy(chat_history)
 chat_new_media["messages"][-1]["content"].append(audio_part)
 check(router.chat_latest_turn_has_media(chat_new_media), "New chat media is detected in the latest turn")
+
+# view_media can request the nearest sampled frame for a specific time.
+check(1 <= router.VIEW_MEDIA_DEFAULT_FRAMES <= 8, "view_media default frame set is bounded")
+check(router.parse_media_time(14.5) == 14.5, "numeric media time parsing")
+check(router.parse_media_time("00:14") == 14.0, "mm:ss media time parsing")
+check(router.parse_media_time("1:02.5") == 62.5, "h:mm media time parsing")
+frame_packet = {"parts": [
+    {"type": "text", "text": "[Video sampling] sampled frames"},
+    {"type": "text", "text": "[Video frame, 00:12.00] Frame 1."},
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AA=="}},
+    {"type": "text", "text": "[Video frame, 00:14.00] Frame 2."},
+    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BB=="}},
+    {"type": "text", "text": "[Audio description] Silence"},
+]}
+selected_parts = router.select_visual_parts(frame_packet, [14.5])
+check(any(isinstance(part, dict) and "nearest sampled frame at 14s" in part.get("text", "") for part in selected_parts), "view_media selects nearest frame time")
+frame_urls = [part["image_url"]["url"] for part in selected_parts if isinstance(part, dict) and part.get("type") == "image_url"]
+check(frame_urls == ["data:image/jpeg;base64,BB=="], "view_media returns only the selected frame")
+all_parts = router.select_visual_parts(frame_packet, [])
+check(len([part for part in all_parts if isinstance(part, dict) and part.get("type") == "image_url"]) == 2, "view_media without time returns sampled frames")
+many_packet = {"parts": [{"type": "text", "text": "[Video sampling] sampled frames"}]}
+for index in range(16):
+    many_packet["parts"].append({"type": "text", "text": f"[Video frame, 00:{index:02d}.00] Frame {index + 1}."})
+    many_packet["parts"].append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{index:02d}=="}})
+limited_parts = router.select_visual_parts(many_packet, [])
+limited_images = [part for part in limited_parts if isinstance(part, dict) and part.get("type") == "image_url"]
+check(len(limited_images) == router.VIEW_MEDIA_DEFAULT_FRAMES, "view_media default output honors frame limit")
 print("ROUTER_UNIT_TESTS_PASS")
